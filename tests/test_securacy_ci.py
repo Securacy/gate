@@ -3,6 +3,7 @@ server that proves redirects are refused."""
 
 import http.server
 import json
+import urllib.error
 import os
 import sys
 import threading
@@ -259,6 +260,42 @@ def test_the_mode(requested, event, has_state, base, mode):
     assert ci.choose_mode(requested, event, has_state, base) == mode
 
 
+def test_auto_sweeps_on_default_branch_push_when_needs_sweep():
+    """The threat model moved to a new version: the next default-branch push checks every control."""
+    assert ci.choose_mode("auto", "push", True, "a" * 40, needs_sweep=True, default_branch_push=True) == "sweep"
+    assert ci.choose_mode("auto", "push", True, "a" * 40, needs_sweep=True, default_branch_push=False) == "diff"
+    assert ci.choose_mode("diff", "push", True, "a" * 40, needs_sweep=True, default_branch_push=True) == "diff"
+
+
+def test_pr_stays_diff_when_needs_sweep():
+    assert ci.choose_mode("auto", "pull_request", True, "a" * 40, needs_sweep=True) == "diff"
+
+
+def test_missing_field_keeps_old_behaviour(monkeypatch):
+    """An old server sends no needs_sweep: a default-branch push stays a change check."""
+    assert ci.choose_mode("auto", "push", True, "a" * 40, default_branch_push=True) == "diff"
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    assert ci.needs_sweep({"has_state": True}) is False
+    assert ci.needs_sweep(None) is False
+    assert ci.needs_sweep({"needs_sweep": True}) is True
+    assert ci.needs_sweep({"needs_sweep": "yes"}) is False
+
+
+@pytest.mark.parametrize("event_name,ref,default,expected", [
+    ("push", "refs/heads/main", "main", True),
+    ("push", "refs/heads/feature", "main", False),
+    ("push", "refs/tags/v1", "main", False),
+    ("schedule", "refs/heads/trunk", "trunk", True),
+    ("workflow_dispatch", "refs/heads/main", "main", True),
+    ("pull_request", "refs/heads/main", "main", False),
+    ("push", "refs/heads/main", None, False),       # no default branch in the event: don't guess
+])
+def test_default_branch_push(monkeypatch, event_name, ref, default, expected):
+    monkeypatch.setenv("GITHUB_REF", ref)
+    event = {"repository": {"default_branch": default}} if default else {}
+    assert ci.default_branch_push(event_name, event) is expected
+
+
 def test_the_base_commit():
     assert ci.base_commit("pull_request", {"pull_request": {"base": {"sha": "A" * 40}}}) == "a" * 40
     assert ci.base_commit("push", {"before": "b" * 40}) == "b" * 40
@@ -486,6 +523,29 @@ def test_prepare_sweeps_when_nothing_was_checked_yet(workflow, monkeypatch):
     _server(monkeypatch, guardrails=dict(GUARDRAILS, has_state=False))
     ci.main(["prepare"])
     assert _outputs(workflow)[1]["mode"] == "sweep"
+
+
+def _push_to_main(repo, monkeypatch):
+    event = repo / "event.json"
+    event.write_text(json.dumps({"before": "c" * 40, "after": "b" * 40,
+                                 "repository": {"private": True, "default_branch": "main"}}), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+
+
+def test_prepare_sweeps_a_main_push_after_the_model_moved(workflow, monkeypatch, capsys):
+    _push_to_main(workflow, monkeypatch)
+    _server(monkeypatch, guardrails=dict(GUARDRAILS, needs_sweep=True))
+    ci.main(["prepare"])
+    assert _outputs(workflow)[1]["mode"] == "sweep"
+    assert "moved to a new version" in capsys.readouterr().out
+
+
+def test_prepare_keeps_a_main_push_a_diff_without_needs_sweep(workflow, monkeypatch):
+    _push_to_main(workflow, monkeypatch)
+    _server(monkeypatch)
+    ci.main(["prepare"])
+    assert _outputs(workflow)[1]["mode"] == "diff"
 
 
 def test_prepare_skips_the_agent_without_a_model_key(workflow, monkeypatch, capsys):
@@ -921,3 +981,87 @@ def test_github_names_the_merged_pull_request_of_a_commit(monkeypatch):
     monkeypatch.setattr(ci, "http", fake)
     assert ci.GitHub("t", "acme/payments", "https://api.github.com").merged_pr("b" * 40) == 4
     assert calls == ["https://api.github.com/repos/acme/payments/commits/" + "b" * 40 + "/pulls"]
+
+
+# ---------------------------------------------------------------------------
+# Signed reports: the workflow's GitHub OIDC token (needs id-token: write)
+# ---------------------------------------------------------------------------
+
+OIDC_ENV = {"ACTIONS_ID_TOKEN_REQUEST_URL": "https://pipelines.actions.example/idtoken/abc?api-version=2.0",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request-token-secret"}
+OIDC_VALUE = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJyZXBvIn0.signature-value"
+
+
+def test_no_oidc_token_without_id_token_permission(monkeypatch):
+    called = []
+    monkeypatch.setattr(ci, "http", lambda *a, **k: called.append(a))
+    assert ci.oidc_token({}) is None
+    assert ci.oidc_token({"ACTIONS_ID_TOKEN_REQUEST_URL": OIDC_ENV["ACTIONS_ID_TOKEN_REQUEST_URL"]}) is None
+    assert called == []
+
+
+def test_oidc_token_asks_for_the_securacy_audience_and_masks_it_at_once(monkeypatch, capsys):
+    fake, calls = _fake_http([(200, {"value": OIDC_VALUE, "count": 1})])
+    monkeypatch.setattr(ci, "http", fake)
+    assert ci.oidc_token(dict(OIDC_ENV)) == OIDC_VALUE
+    method, url, headers, _ = calls[0]
+    assert method == "GET" and url == OIDC_ENV["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=securacy"
+    assert headers == {"Authorization": "bearer request-token-secret"}
+    printed = capsys.readouterr().out
+    assert printed.splitlines() == [f"::add-mask::{OIDC_VALUE}"]  # nothing else carries it
+    assert "request-token-secret" not in printed
+
+
+@pytest.mark.parametrize("answer", [(500, None), (200, {"value": ""}), (200, {"nope": 1}), (200, {"value": "x" * 9000}),
+                                    "raise"])
+def test_no_oidc_token_is_a_warning_and_an_unsigned_report(monkeypatch, capsys, answer):
+    def fake(method, url, headers, payload=None, timeout=60):
+        if answer == "raise":
+            raise urllib.error.URLError("unreachable")
+        return ci.HttpResult(*answer)
+
+    monkeypatch.setattr(ci, "http", fake)
+    assert ci.oidc_token(dict(OIDC_ENV)) is None
+    printed = capsys.readouterr().out
+    assert "::warning::" in printed and "unsigned" in printed and "request-token-secret" not in printed
+
+
+def test_an_oidc_request_url_that_isnt_https_is_never_called(monkeypatch):
+    called = []
+    monkeypatch.setattr(ci, "http", lambda *a, **k: called.append(a))
+    assert ci.oidc_token({**OIDC_ENV, "ACTIONS_ID_TOKEN_REQUEST_URL": "http://pipelines.actions.example/t"}) is None
+    assert called == []
+
+
+def test_submit_sends_the_oidc_token_only_as_a_header(monkeypatch):
+    fake, calls = _fake_http([(200, {"status": "complete", "outcome": "pass"})])
+    monkeypatch.setattr(ci, "http", fake)
+    ci.submit("https://api.securacy.ai", "sk-ci-secret", {"repository": "acme/payments"}, oidc=OIDC_VALUE)
+    _, _, headers, payload = calls[0]
+    assert headers == {"X-API-Key": "sk-ci-secret", "X-Securacy-OIDC": OIDC_VALUE}
+    assert OIDC_VALUE not in json.dumps(payload)
+
+
+def test_check_signs_the_report_when_the_job_can(workflow, monkeypatch, capsys):
+    for name, value in OIDC_ENV.items():
+        monkeypatch.setenv(name, value)
+    seen = []
+
+    def fake(method, url, headers, payload=None, timeout=60):
+        seen.append((url, dict(headers)))
+        if url.startswith(OIDC_ENV["ACTIONS_ID_TOKEN_REQUEST_URL"]):
+            return ci.HttpResult(200, {"value": OIDC_VALUE})
+        if url.endswith("/cicd/guardrails"):
+            return ci.HttpResult(200, GUARDRAILS)
+        return ci.HttpResult(200, {"status": "complete", "outcome": "pass", "summary_markdown": "verdict pass",
+                                   "comment_markdown": "<!-- securacy-ci -->", "sarif": {"version": "2.1.0"}})
+
+    monkeypatch.setattr(ci, "http", fake)
+    monkeypatch.setattr(ci, "_git_changed_files", lambda workspace, base: [])
+    ci.main(["prepare"])
+    assert ci.main(["check"]) == 0
+    analyze = [h for u, h in seen if u.endswith("/cicd/analyze")]
+    assert analyze and analyze[-1]["X-Securacy-OIDC"] == OIDC_VALUE
+    printed = capsys.readouterr().out
+    assert printed.count(OIDC_VALUE) == 1 and f"::add-mask::{OIDC_VALUE}" in printed
+    assert all("X-Securacy-OIDC" not in h for u, h in seen if not u.endswith("/cicd/analyze"))

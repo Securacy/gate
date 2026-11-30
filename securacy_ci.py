@@ -32,6 +32,10 @@ Security notes:
   * Every file read stays inside the workspace; symlinks out of it are refused.
   * An override only counts when the securacy-override label was added by a
     user with admin or maintain permission who also left a written reason.
+  * Signed reports: with id-token: write, the check asks GitHub for an OIDC
+    token (audience "securacy"), masks it at once, and sends it only as the
+    X-Securacy-OIDC header of POST /cicd/analyze. Without the permission, or
+    when GitHub doesn't answer, the report goes unsigned with a warning.
 """
 
 import json
@@ -336,13 +340,46 @@ def _detail(result: HttpResult) -> str:
     return str(detail or body.get("error") or f"HTTP {result.status}")
 
 
-def submit(url: str, key: str, payload: Dict[str, Any], attempts: int = 3) -> Dict[str, Any]:
+OIDC_AUDIENCE = "securacy"
+OIDC_HEADER = "X-Securacy-OIDC"
+MAX_OIDC_TOKEN = 8192
+
+
+def oidc_token(env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """The workflow's GitHub OIDC token for Securacy, when the job has
+    id-token: write (GitHub then sets ACTIONS_ID_TOKEN_REQUEST_URL and _TOKEN).
+    Masked in the log as soon as it arrives. None when the job can't get one."""
+    source = os.environ if env is None else env
+    request_url = source.get("ACTIONS_ID_TOKEN_REQUEST_URL") or ""
+    request_token = source.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN") or ""
+    if not request_url or not request_token:
+        return None
+    if urllib.parse.urlparse(request_url).scheme != "https":
+        log("warning", "GitHub's OIDC token URL isn't https, so this report goes unsigned.")
+        return None
+    url = request_url + ("&" if "?" in request_url else "?") + "audience=" + urllib.parse.quote(OIDC_AUDIENCE)
+    try:
+        result = http("GET", url, {"Authorization": f"bearer {request_token}"}, timeout=30)
+    except (urllib.error.URLError, OSError):
+        result = HttpResult(0, None)
+    value = result.body.get("value") if result.status == 200 and isinstance(result.body, dict) else None
+    if not isinstance(value, str) or not value or len(value) > MAX_OIDC_TOKEN:
+        log("warning", f"GitHub didn't give this job an OIDC token (HTTP {result.status}), so this report goes "
+                       "unsigned. A repository that requires signed reports will fail the check.")
+        return None
+    print(f"::add-mask::{value}", flush=True)
+    return value
+
+
+def submit(url: str, key: str, payload: Dict[str, Any], attempts: int = 3,
+           oidc: Optional[str] = None) -> Dict[str, Any]:
     """POST /cicd/analyze. Retries network errors and 5xx (the server
     de-duplicates by commit and input). Returns the run, or an error dict
-    with `outcome` set like the server would."""
+    with `outcome` set like the server would. `oidc` signs the report."""
+    headers = {"X-API-Key": key, **({OIDC_HEADER: oidc} if oidc else {})}
     for attempt in range(1, attempts + 1):
         try:
-            result = http("POST", f"{url}/cicd/analyze", {"X-API-Key": key}, payload)
+            result = http("POST", f"{url}/cicd/analyze", headers, payload)
         except (urllib.error.URLError, OSError) as exc:
             result = HttpResult(0, {"detail": str(getattr(exc, "reason", exc))})
         if result.status in (200, 202) and isinstance(result.body, dict):
@@ -395,14 +432,32 @@ def fetch_guardrails(url: str, key: str) -> Optional[Dict[str, Any]]:
 # prepare: mode, changed files and the agent's prompt
 # ---------------------------------------------------------------------------
 
-def choose_mode(requested: str, event_name: str, has_state: bool, base: Optional[str]) -> str:
-    """A full sweep when asked or by hand, when nothing has been
-    checked yet, or when there's no earlier commit to compare with."""
+def choose_mode(requested: str, event_name: str, has_state: bool, base: Optional[str],
+                needs_sweep: bool = False, default_branch_push: bool = False) -> str:
+    """A full sweep when asked or by hand, when nothing has been checked
+    yet, when there's no earlier commit to compare with, or on the default
+    branch after the threat model moved to a new version (needs_sweep)."""
     if requested in ("sweep", "diff"):
         return requested if requested == "sweep" or base else "sweep"
     if event_name == "workflow_dispatch" or not has_state or not base:
         return "sweep"
+    if needs_sweep and default_branch_push:
+        return "sweep"
     return "diff"
+
+
+def needs_sweep(current: Optional[Dict[str, Any]]) -> bool:
+    """Whether Securacy asks for a sweep (old servers don't send the field)."""
+    return (current or {}).get("needs_sweep") is True
+
+
+def default_branch_push(event_name: str, event: Dict[str, Any]) -> bool:
+    """A push, dispatch or schedule on the repository's default branch: the
+    runs that write what Securacy knows about the code."""
+    if event_name not in ("push", "workflow_dispatch", "schedule"):
+        return False
+    default = str((event.get("repository") or {}).get("default_branch") or "")
+    return bool(default) and os.environ.get("GITHUB_REF") == f"refs/heads/{default}"
 
 
 def base_commit(event_name: str, event: Dict[str, Any]) -> Optional[str]:
@@ -502,9 +557,16 @@ def prepare() -> int:
     flavor = (current or {}).get("agent_flavor") or "claude"
     agent_file = next((f for f in files if f.get("flavor") == flavor), None)
     base = base_commit(event_name, event)
-    mode = choose_mode(_input("mode", "auto"), event_name, bool((current or {}).get("has_state")), base)
+    model_moved = needs_sweep(current)
+    on_default_branch = default_branch_push(event_name, event)
+    mode = choose_mode(_input("mode", "auto"), event_name, bool((current or {}).get("has_state")), base,
+                       needs_sweep=model_moved, default_branch_push=on_default_branch)
+    if model_moved and on_default_branch and mode == "sweep":
+        log("notice", "The threat model moved to a new version, so this run checks every control.")
     context: Dict[str, Any] = {"mode": mode, "base": base, "changed_files": None,
-                               "baseline_version": (current or {}).get("baseline_version")}
+                               "baseline_version": (current or {}).get("baseline_version"),
+                               # A server that doesn't say has no first-scan history sweep to ask for.
+                               "has_scan": (current or {}).get("has_scan", True) is not False}
 
     if mode == "diff":
         changed = changed_files(workspace, event_name, event, base, _github())
@@ -781,7 +843,8 @@ def merged_pr_from_message(message: Any) -> Optional[int]:
 
 def build_payload(event_name: str, event: Dict[str, Any], env: Dict[str, str], *, mode: str,
                   changed: Optional[List[str]], agent_report: Optional[Dict[str, Any]],
-                  override: Optional[Dict[str, str]], merged_pr: Optional[int] = None) -> Dict[str, Any]:
+                  override: Optional[Dict[str, str]], merged_pr: Optional[int] = None,
+                  scan: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     pull = event.get("pull_request") or {}
     head_commit = event.get("head_commit") or {}
     events = ("pull_request", "push", "workflow_dispatch", "schedule")
@@ -802,6 +865,8 @@ def build_payload(event_name: str, event: Dict[str, Any], env: Dict[str, str], *
         payload["merged_pr"] = merged_pr
     if head_commit.get("timestamp"):
         payload["commit_time"] = head_commit["timestamp"]
+    if scan is not None:
+        payload["scan"] = scan
     return payload
 
 
@@ -891,8 +956,8 @@ def check() -> int:
         merged_pr = (github.merged_pr(env["GITHUB_SHA"]) if github else None) or \
             merged_pr_from_message((event.get("head_commit") or {}).get("message"))
     payload = build_payload(event_name, event, dict(env), mode=mode, changed=changed, agent_report=report,
-                            override=override, merged_pr=merged_pr)
-    result = submit(url, key, payload)
+                            override=override, merged_pr=merged_pr, scan=scan_report())
+    result = submit(url, key, payload, oidc=oidc_token())
     if result.get("status") in ("queued", "running"):
         result = wait_for(url, key, result, _minutes(_input("timeout-minutes", "15")) * 60)
 
@@ -1001,11 +1066,75 @@ def sync() -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# scan: the supply-chain scanners, before the agent, with none of the keys
+# ---------------------------------------------------------------------------
+
+SCAN_NAME = "scan.json"
+_HERE = str(Path(__file__).resolve().parent)
+
+
+def _scan_module():
+    """securacy_scan, from this file's folder even when this file was loaded by path."""
+    if _HERE not in sys.path:
+        sys.path.insert(0, _HERE)
+    import securacy_scan
+
+    return securacy_scan
+
+
+def scan_report() -> Optional[Dict[str, Any]]:
+    """What the scan step left for submit, if it ran and the file is sane."""
+    securacy_scan = _scan_module()
+
+    path = agent_dir() / SCAN_NAME
+    try:
+        if not path.is_file() or path.stat().st_size > securacy_scan.MAX_SCAN_BYTES:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) and data.get("schema") == securacy_scan.SCHEMA else None
+
+
+def scan() -> int:
+    """Run the scanners. Never fails the job: a scanner problem only means
+    that part wasn't scanned, and the check says so."""
+    securacy_scan = _scan_module()
+
+    try:
+        options = securacy_scan.ScanOptions(
+            enabled=_input("scan", "auto").strip().lower() != "off",
+            verify_secrets=_input("secret-verification", "false").strip().lower() == "true",
+            osv_offline=_input("osv-offline", "false").strip().lower() == "true",
+            timeout_s=_minutes(_input("scan-timeout-minutes", "10")) * 60)
+        if not options.enabled:
+            print("Securacy: the supply-chain scan is off (scan: off).", flush=True)
+            return 0
+        workspace = Path(os.environ.get("GITHUB_WORKSPACE") or ".")
+        runner_temp = Path(os.environ.get("RUNNER_TEMP") or workspace)
+        event_name, event = _event()
+        result = securacy_scan.run_scan(
+            workspace, event_name, event, options, has_scan=_context().get("has_scan", True) is not False,
+            out_dir=agent_dir(), artifacts_dir=runner_temp / "securacy", tools_dir=runner_temp / "securacy-tools")
+        for notice in result.notices:
+            log("notice", notice)
+        if result.sbom_path:
+            set_output("sbom-file", str(result.sbom_path))
+        doc = result.doc or {}
+        counts = ", ".join(f"{len(doc.get(k) or [])} {k}" for k in ("components", "vulnerabilities", "secrets",
+                                                                     "workflows", "iac"))
+        print(f"Securacy: supply-chain scan done ({counts}).", flush=True)
+    except Exception as exc:  # noqa: BLE001  (a scan problem must never fail someone's job)
+        log("warning", f"The supply-chain scan didn't complete ({type(exc).__name__}). Not scanned.")
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     """Setup mistakes fail the step; anything unexpected only warns, so a
     hiccup on GitHub's or Securacy's side never blocks someone's PR."""
     command = (argv if argv is not None else sys.argv[1:] or ["check"])[0]
-    handlers = {"prepare": prepare, "check": check, "sync": sync}
+    handlers = {"prepare": prepare, "scan": scan, "check": check, "sync": sync}
     if command not in handlers:
         log("error", f"Unknown command {command!r}.")
         return 1
