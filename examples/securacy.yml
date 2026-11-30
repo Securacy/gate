@@ -41,7 +41,7 @@ jobs:
           persist-credentials: false   # nothing here pushes, so the token stays out of .git/config
       - name: SecuracyAI Gate
         id: securacy
-        uses: securacy/gate@2372901907eaec02bbc532124fe10a928c52747d  # v1.2.0
+        uses: securacy/gate@42ae573d8aab91c162c9976ea74486c256f3b2d6  # v1.3.0
         with:
           api-key: ${{ secrets.SECURACY_CI_KEY }}
           server-url: "https://api.example.securacy.ai"
@@ -72,7 +72,7 @@ jobs:
         with:
           persist-credentials: false   # the pull request goes through the GitHub API, not git push
       - name: SecuracyAI Gate guardrails
-        uses: securacy/gate@2372901907eaec02bbc532124fe10a928c52747d  # v1.2.0
+        uses: securacy/gate@42ae573d8aab91c162c9976ea74486c256f3b2d6  # v1.3.0
         with:
           command: sync-guardrails
           api-key: ${{ secrets.SECURACY_CI_KEY }}
