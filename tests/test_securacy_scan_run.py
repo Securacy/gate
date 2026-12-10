@@ -128,6 +128,21 @@ def test_secret_scan_falls_back_to_tree_when_range_is_missing(workspace, tmp_pat
     assert any("full sweep of the working tree" in n for n in result.notices)
 
 
+def test_a_pull_request_scan_carries_the_declared_dependencies(workspace, tmp_path):
+    assert run(workspace, tmp_path)[0].doc["declared"] == []  # the fake git reports no changed files
+
+
+def test_a_sweep_has_no_declared_dependencies(workspace, tmp_path):
+    result, _ = run(workspace, tmp_path, event_name="workflow_dispatch", event={})
+    assert "declared" not in result.doc
+
+
+def test_missing_commits_say_new_dependencies_were_not_checked(workspace, tmp_path):
+    result, _ = run(workspace, tmp_path, runner=FakeRunner(git_ok=False))
+    assert "declared" not in result.doc
+    assert any("New dependencies weren't checked" in n for n in result.notices)
+
+
 def test_secret_ranges_per_event(workspace, tmp_path):
     _, runner = run(workspace, tmp_path)
     assert f"--log-opts={BASE}..{HEAD}" in runner.argv("gitleaks")
