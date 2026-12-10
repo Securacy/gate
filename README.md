@@ -162,6 +162,8 @@ Before the agent runs, the action also scans the checkout with pinned open-sourc
   To accept a finding, dismiss it in Securacy, or use the override label.
 - **Never blocks on its own failure.** A scanner that fails, times out or isn't available on the runner
   (scanners run on Linux x64 and arm64) is reported as *not scanned*.
+- **Missing dependencies warn.** New dependencies in `package.json` and requirements files are checked against
+  npm and PyPI. A package name or exact version that does not exist produces a warning; it never blocks.
 - **What can block** (with the gate set to block): a secret, a malicious package, a vulnerability on CISA's
   known-exploited list, or a critical vulnerability with a fixed version, when this change adds it. Other
   findings warn. What `main` already had never changes a pull request's result.
@@ -268,8 +270,9 @@ with a warning, which is fine while the setting is off. Two things to know befor
 
 To Securacy: the agent's report (rule and control IDs, statuses, file paths and line numbers), the
 list of files the change touched, the commit's metadata, and the supply-chain scan (package names,
-versions, licenses and manifest paths; advisory ids and their one-line titles; rule ids, with Checkov's
-check titles, and file, line and commit). **Never your source code or a secret's value**: the agent and the scanners read the code on your runner. OSV-Scanner
+versions, licenses and manifest paths; names and versions of newly declared dependencies; advisory ids and
+their one-line titles; rule ids, with Checkov's check titles, and file, line and commit). **Never your source
+code or a secret's value**: the agent and the scanners read the code on your runner. OSV-Scanner
 sends package names and versions to OSV and deps.dev unless `osv-offline: true`; Grype and Checkov
 download their databases or images. On **public** repositories the PR comment shows counts
 only (vulnerable packages are named, since the dependency list is public anyway), and no SARIF, report or guardrails pull request is produced, since anyone can read those.
