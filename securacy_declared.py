@@ -19,6 +19,9 @@ _PATH = re.compile(r"^(?!/)(?!.*//)(?!.*(?:^|/)\.{1,2}(?:/|$))[A-Za-z0-9_.@+/-]{
 _EXACT_NPM = re.compile(r"^[v=]?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$")
 _REQUIREMENTS = re.compile(r"^requirements(?:[-_.][\w.-]*)?\.txt$")
 _PYPI_NAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+_SPECIFIERS = re.compile(
+    r"(?:===|==|~=|!=|<=|>=|<|>)\s*[^\s,]+(?:\s*,\s*(?:===|==|~=|!=|<=|>=|<|>)\s*[^\s,]+)*"
+)
 _INDEX_OPTIONS = ("-i", "--index-url", "--extra-index-url", "-f", "--find-links", "--no-index")
 _IGNORED_FOLDERS = {
     "node_modules", "vendor", ".venv", "venv", "dist", "build", "test", "tests", "__tests__", "fixtures", "testdata"
@@ -80,9 +83,10 @@ def parse_requirements(text: str) -> List[Tuple[str, Optional[str]]]:
         line = re.sub(r"(?:(?<=\s)|^)#.*$", "", raw).strip()
         line = re.sub(r"\s+--hash=\S+", "", line).strip()
         line = line.split(";", 1)[0].strip()
+        line = re.sub(r"\s+--\S.*$", "", line).strip()
         if (not line or line.startswith(("-", ".", "/")) or "://" in line or " @ " in line):
             continue
-        match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?(.*)", line)
+        match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?\s*(.*)", line)
         if not match:
             continue
         name, constraint = match.groups()
@@ -90,15 +94,16 @@ def parse_requirements(text: str) -> List[Tuple[str, Optional[str]]]:
             continue
         constraint = constraint.strip()
         version = None
-        if constraint.startswith("=="):
-            candidate = constraint[2:]
+        exact = re.fullmatch(r"==\s*([^\s,]+)", constraint)
+        if exact:
+            candidate = exact.group(1)
             if "*" in candidate or "+" in candidate:
                 version = None
             elif candidate and _VERSION.fullmatch(candidate):
                 version = candidate
             else:
                 continue
-        elif constraint and not constraint.startswith((">=", "<=", ">", "<", "~=", "!=")):
+        elif constraint and not _SPECIFIERS.fullmatch(constraint):
             continue
         item = (name, version)
         if item not in seen:
@@ -128,13 +133,15 @@ def _blob(git: Git, sha: str, path: str) -> Optional[bytes]:
 def _workspace_names(git: Git, head: str, paths: List[str]) -> set:
     names = set()
     for path in paths:
-        if PurePosixPath(path).name != "package.json" or not _PATH.fullmatch(path):
+        parts = PurePosixPath(path).parts
+        if (parts[-1] != "package.json" or not _PATH.fullmatch(path)
+                or "node_modules" in parts[:-1]):
             continue
         raw = _blob(git, head, path)
         if raw is None or len(raw) > _MAX_BYTES:
             continue
         try:
-            doc = json.loads(raw.decode("utf-8"))
+            doc = json.loads(raw.decode("utf-8-sig"))
         except (UnicodeDecodeError, ValueError):
             continue
         if isinstance(doc, dict) and isinstance(doc.get("name"), str):
@@ -153,7 +160,7 @@ def _registry_settings(git: Git, head: str, paths: List[str]) -> Tuple[bool, set
         if raw is None or len(raw) > _MAX_BYTES:
             continue
         try:
-            text = raw.decode("utf-8")
+            text = raw.decode("utf-8-sig")
         except UnicodeDecodeError:
             continue
         if name == ".yarnrc.yml" and ("npmRegistryServer:" in text or "npmScopes:" in text):
@@ -180,6 +187,8 @@ def added_dependencies(git: Git, base: str, head: str) -> Optional[List[Dict[str
         return None
     paths = [part.decode("utf-8", errors="surrogateescape") for part in changed.split(b"\0") if part]
     manifests = [path for path in paths if _manifest_path(path) is not None][: _MAX_MANIFESTS]
+    if not manifests:
+        return []
     listed = git(["ls-tree", "-r", "--name-only", "-z", head])
     all_paths = ([part.decode("utf-8", errors="surrogateescape") for part in listed.split(b"\0") if part]
                  if listed is not None else [])
@@ -195,8 +204,8 @@ def added_dependencies(git: Git, base: str, head: str) -> Optional[List[Dict[str
         if head_raw is None or len(head_raw) > _MAX_BYTES:
             continue
         try:
-            old_text = old_raw.decode("utf-8") if old_raw is not None else ""
-            head_text = head_raw.decode("utf-8")
+            old_text = old_raw.decode("utf-8-sig") if old_raw is not None else ""
+            head_text = head_raw.decode("utf-8-sig")
         except UnicodeDecodeError:
             continue
         if ecosystem == "npm":

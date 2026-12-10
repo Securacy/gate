@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import securacy_declared as declared  # noqa: E402
 
@@ -78,6 +80,16 @@ def test_requirement_lines():
         ("flask", None), ("six", "1.16.0")]
 
 
+@pytest.mark.parametrize(("line", "expected"), [
+    ("zzq-nope == 1.0.0", [("zzq-nope", "1.0.0")]),
+    ("zzq-nope== 1.0.0", [("zzq-nope", "1.0.0")]),
+    ("zzq-nope==1.0.0 --config-settings=x=1", [("zzq-nope", "1.0.0")]),
+    ("zzq-nope==1.0.0,!=1.0.1", [("zzq-nope", None)]),
+])
+def test_requirement_constraints_allow_spacing_and_other_valid_constraints(line, expected):
+    assert declared.parse_requirements(line) == expected
+
+
 def test_a_requirements_file_with_its_own_index_is_left_out():
     assert declared.parse_requirements("--extra-index-url https://pypi.internal.example/\nzzq-nope==1.0.0\n") == []
 
@@ -95,3 +107,41 @@ def test_a_broken_manifest_is_not_an_error(tmp_path):
 def test_commits_that_cannot_be_read_give_none(tmp_path):
     added(tmp_path, {}, {})
     assert declared.added_dependencies(_git(tmp_path), "0" * 40, "1" * 40) is None
+
+
+def test_utf8_bom_manifests_are_read(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=str(tmp_path), check=True)
+    (tmp_path / "package.json").write_text("{}\n", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=str(tmp_path), check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                    "commit", "-qm", "c", "--allow-empty"], cwd=str(tmp_path), check=True)
+    git = _git(tmp_path)
+    base = git(["rev-parse", "HEAD"]).decode().strip()
+
+    (tmp_path / "package.json").write_text(pkg({"zzq-nope": "1.0.0"}), encoding="utf-8-sig")
+    (tmp_path / "requirements.txt").write_text("zzq-pypi==2.0.0\n", encoding="utf-8-sig")
+    subprocess.run(["git", "add", "-A"], cwd=str(tmp_path), check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                    "commit", "-qm", "c"], cwd=str(tmp_path), check=True)
+    head = git(["rev-parse", "HEAD"]).decode().strip()
+    assert names(declared.added_dependencies(git, base, head)) == [
+        ("zzq-nope", "1.0.0"), ("zzq-pypi", "2.0.0")]
+
+
+def test_no_manifest_change_stops_before_listing_or_reading_repository_files():
+    calls = []
+
+    def git(args):
+        calls.append(args)
+        if args[0] == "merge-base":
+            return b"a" * 40
+        if args[0] == "diff":
+            return b"src/app.py\0"
+        raise AssertionError(args)
+
+    assert declared.added_dependencies(git, "a" * 40, "b" * 40) == []
+    assert calls == [
+        ["merge-base", "a" * 40, "b" * 40],
+        ["diff", "--name-only", "--no-renames", "--diff-filter=AM", "-z", "a" * 40, "b" * 40],
+    ]
