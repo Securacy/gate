@@ -2,8 +2,9 @@
 turned into one small `securacy-scan:v1` document for Securacy.
 
 What leaves the runner: package URLs, versions, licenses and manifest paths;
-advisory ids; rule ids with file, line and commit for secrets, workflow and
-IaC findings. Never code, and never a secret's value: Gitleaks runs with
+names and versions of newly declared dependencies; advisory ids; rule ids
+with file, line and commit for secrets, workflow and IaC findings. Never
+code, and never a secret's value: Gitleaks runs with
 --redact, and TruffleHog's raw fields are dropped while its output is read.
 
 Normalisers here are pure functions over each tool's JSON, so they are tested
@@ -23,13 +24,14 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 import securacy_tools
+import securacy_declared
 
 SCHEMA = "securacy-scan:v1"
 PURL_TYPES = ("npm", "pypi", "maven", "golang", "cargo", "gem", "nuget", "composer", "pub", "swift", "hex",
               "deb", "apk", "rpm", "github")
 SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "unknown": 0}
 LIMITS = {"components": 10000, "vulnerabilities": 2000, "secrets": 500, "workflows": 500, "iac": 1000,
-          "iac_resources": 1000}
+          "iac_resources": 1000, "declared": 200}
 MAX_SCAN_BYTES = 4 * 1024 * 1024
 # Checkov's open-source output often has no severity. These are the checks we
 # rate ourselves because their meaning is unambiguous (public data, admin
@@ -806,6 +808,14 @@ class _Runner:
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
         return proc.returncode == 0
 
+    def git(self, args: List[str]) -> Optional[bytes]:
+        try:
+            proc = self.runner(["git"] + args, cwd=str(self.workspace), env=self.env,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return proc.stdout if proc.returncode == 0 else None
+
 
 def _dependencies(run: _Runner, workspace: Path, sbom: Path, offline: bool, settings: Path) -> Tuple[list, list]:
     components: List[Dict[str, Any]] = []
@@ -888,10 +898,20 @@ def run_scan(workspace: Path, event_name: str, event: Dict[str, Any], options: S
     components, vulns = _dependencies(run, workspace, sbom, options.osv_offline, settings)
 
     scope, base, head = secret_scope(event_name, event, has_scan)
+    has_commit_range = bool(base and head)
     if base and head and not (run.commit_exists(base) and run.commit_exists(head)):
         run.notices.append("The change's commits are not all in this checkout (a force push or a shallow clone), "
                            "so the secret scan did a full sweep of the working tree instead.")
         scope, base, head = "tree", None, None
+    declared = None
+    if base and head:
+        try:
+            declared = securacy_declared.added_dependencies(run.git, base, head)
+        except Exception:  # noqa: BLE001  (a parser bug must not lose the rest of the scan)
+            declared = None
+    if has_commit_range and declared is None:
+        run.notices.append("New dependencies weren't checked against the public registries: "
+                           "the change's commits couldn't be read.")
     secrets = _secrets(run, out_dir, scope, base, head, options.verify_secrets, settings)
 
     workflows: List[Dict[str, Any]] = []
@@ -912,8 +932,11 @@ def run_scan(workspace: Path, event_name: str, event: Dict[str, Any], options: S
             iac, resources = iac_from_checkov(run.parse("checkov", run.call(
                 "checkov", checkov_argv(docker, image, workspace), ok_codes=(0, 1))))
 
-    doc = cap_scan({"schema": SCHEMA, "tools": run.status, "secrets_scope": scope, "components": components,
-                    "vulnerabilities": vulns, "secrets": secrets, "workflows": workflows, "iac": iac,
-                    "iac_resources": resources, "truncated": False})
+    scan_doc = {"schema": SCHEMA, "tools": run.status, "secrets_scope": scope, "components": components,
+                "vulnerabilities": vulns, "secrets": secrets, "workflows": workflows, "iac": iac,
+                "iac_resources": resources, "truncated": False}
+    if declared is not None:
+        scan_doc["declared"] = declared
+    doc = cap_scan(scan_doc)
     (out_dir / "scan.json").write_text(json.dumps(doc), encoding="utf-8")
     return ScanResult(doc, run.notices, sbom if sbom.is_file() else None)
