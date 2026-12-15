@@ -74,7 +74,7 @@ prompt and writes its whole reply to `report-file`, and `submit` checks and send
 
 ```yaml
       - id: prepare
-        uses: securacy/gate@42ae573d8aab91c162c9976ea74486c256f3b2d6  # v1.3.0
+        uses: securacy/gate@86b4c2e9bd74c27798dd7a99810b506ff9b8f63f  # v1.4.0
         with:
           command: prepare
           api-key: ${{ secrets.SECURACY_CI_KEY }}
@@ -86,7 +86,7 @@ prompt and writes its whole reply to `report-file`, and `submit` checks and send
           REPORT_FILE: ${{ steps.prepare.outputs.report-file }}
         run: my-agent --read-only --prompt-file "$PROMPT_FILE" > "$REPORT_FILE"   # your agent here
       - id: securacy
-        uses: securacy/gate@42ae573d8aab91c162c9976ea74486c256f3b2d6  # v1.3.0
+        uses: securacy/gate@86b4c2e9bd74c27798dd7a99810b506ff9b8f63f  # v1.4.0
         with:
           command: submit
           api-key: ${{ secrets.SECURACY_CI_KEY }}
